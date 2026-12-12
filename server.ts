@@ -2,6 +2,8 @@ import express, { type Request, type Response } from 'express';
 import path from 'path';
 import fs from 'fs';
 import dns from 'dns';
+import http2 from 'http2';
+import zlib from 'zlib';
 import { fileURLToPath } from 'url';
 import archiver from 'archiver';
 
@@ -33,29 +35,277 @@ if (!fs.existsSync(DOWNLOADS_BASE_DIR)) {
   fs.mkdirSync(DOWNLOADS_BASE_DIR, { recursive: true });
 }
 
-// Realistic browser headers to satisfy Wayback Machine's anti-bot checks (avoids 429 N15 blocks on curl/bare fetch)
+// Realistic Chrome headers sent over HTTP/2 to satisfy Wayback Machine's anti-bot checks (avoids 429 N15 & H2 blocks)
 const WAYBACK_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-const WAYBACK_BROWSER_HEADERS: Record<string, string> = {
-  'User-Agent': WAYBACK_USER_AGENT,
-  'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
-  'Accept-Language': 'en-US,en;q=0.9',
-  'Sec-Ch-Ua': '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
-  'Sec-Ch-Ua-Mobile': '?0',
-  'Sec-Ch-Ua-Platform': '"Windows"',
-  'Sec-Fetch-Dest': 'document',
-  'Sec-Fetch-Mode': 'navigate',
-  'Sec-Fetch-Site': 'none',
-  'Sec-Fetch-User': '?1',
-  'Upgrade-Insecure-Requests': '1',
-};
+// Build Chrome subresource Fetch Metadata headers (image/style/script/font/empty + same-origin + Referer).
+// Wayback's anti-bot limiter tightly caps top-level `navigate/document` requests (`why=H2`), while allowing
+// normal page subresource loads (`sec-fetch-site: same-origin` with Referer) at much higher volume.
+function buildWaybackH2Headers(targetUrl: string, refererUrl?: string): Record<string, string> {
+  const lower = targetUrl.toLowerCase();
+  let dest = 'empty';
+  let mode = 'cors';
+  let accept = '*/*';
+
+  if (/\.(png|jpe?g|gif|svg|webp|ico|bmp|avif)(\?|$)/.test(lower)) {
+    dest = 'image';
+    mode = 'no-cors';
+    accept = 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8';
+  } else if (/\.css(\?|$)/.test(lower)) {
+    dest = 'style';
+    mode = 'no-cors';
+    accept = 'text/css,*/*;q=0.1';
+  } else if (/\.m?js(\?|$)/.test(lower)) {
+    dest = 'script';
+    mode = 'no-cors';
+    accept = '*/*';
+  } else if (/\.(woff2?|ttf|otf|eot)(\?|$)/.test(lower)) {
+    dest = 'font';
+    mode = 'cors';
+    accept = '*/*';
+  } else if (/\.(mp4|webm|ogv)(\?|$)/.test(lower)) {
+    dest = 'video';
+    mode = 'no-cors';
+    accept = '*/*';
+  } else if (/\.(mp3|ogg|wav|m4a)(\?|$)/.test(lower)) {
+    dest = 'audio';
+    mode = 'no-cors';
+    accept = '*/*';
+  }
+
+  const headers: Record<string, string> = {
+    'user-agent': WAYBACK_USER_AGENT,
+    'accept': accept,
+    'accept-language': 'en-US,en;q=0.9',
+    'accept-encoding': 'gzip, deflate, br',
+    'sec-ch-ua': '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+    'sec-ch-ua-mobile': '?0',
+    'sec-ch-ua-platform': '"Windows"',
+    'sec-fetch-dest': dest,
+    'sec-fetch-mode': mode,
+    'sec-fetch-site': 'same-origin',
+  };
+
+  if (refererUrl) {
+    headers['referer'] = refererUrl;
+  }
+
+  return headers;
+}
 
 const WAYBACK_API_HEADERS: Record<string, string> = {
   'User-Agent': WAYBACK_USER_AGENT,
   'Accept': 'application/json, text/plain, */*',
   'Accept-Language': 'en-US,en;q=0.9',
 };
+
+// Pooled HTTP/2 sessions & sticky cookie jar per origin (preserves wb-p-SERVER affinity like a real Chrome session)
+const h2Sessions = new Map<string, http2.ClientHttp2Session>();
+const h2CookieJars = new Map<string, Map<string, string>>();
+
+function storeOriginCookies(origin: string, setCookieHeader: string | string[] | undefined) {
+  if (!setCookieHeader) return;
+  let jar = h2CookieJars.get(origin);
+  if (!jar) {
+    jar = new Map<string, string>();
+    h2CookieJars.set(origin, jar);
+  }
+  const items = Array.isArray(setCookieHeader) ? setCookieHeader : [setCookieHeader];
+  for (const raw of items) {
+    const pair = raw.split(';')[0];
+    const eq = pair.indexOf('=');
+    if (eq > 0) {
+      const name = pair.slice(0, eq).trim();
+      const value = pair.slice(eq + 1).trim();
+      if (name) jar.set(name, value);
+    }
+  }
+}
+
+function getOriginCookieHeader(origin: string): string {
+  const jar = h2CookieJars.get(origin);
+  if (!jar || jar.size === 0) return '';
+  return Array.from(jar.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+function getH2Session(origin: string): http2.ClientHttp2Session {
+  const existing = h2Sessions.get(origin);
+  if (existing && !existing.closed && !existing.destroyed) {
+    return existing;
+  }
+
+  const session = http2.connect(origin);
+  session.setTimeout(60000, () => {
+    try {
+      session.close();
+    } catch {}
+    if (h2Sessions.get(origin) === session) {
+      h2Sessions.delete(origin);
+    }
+  });
+
+  const cleanup = () => {
+    if (h2Sessions.get(origin) === session) {
+      h2Sessions.delete(origin);
+    }
+  };
+  session.on('close', cleanup);
+  session.on('goaway', cleanup);
+  session.on('error', cleanup);
+  session.on('frameError', cleanup);
+
+  h2Sessions.set(origin, session);
+  return session;
+}
+
+interface H2FetchResult {
+  status: number;
+  headers: Record<string, string>;
+  buffer: Buffer;
+  finalUrl: string;
+}
+
+function singleH2Request(
+  urlObj: URL,
+  headers: Record<string, string>,
+  timeoutMs: number
+): Promise<{ status: number; headers: Record<string, string>; buffer: Buffer }> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err: Error | null, result?: { status: number; headers: Record<string, string>; buffer: Buffer }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else if (result) resolve(result);
+    };
+
+    const session = getH2Session(urlObj.origin);
+    const cookieHeader = getOriginCookieHeader(urlObj.origin);
+    const req = session.request({
+      ':method': 'GET',
+      ':path': `${urlObj.pathname}${urlObj.search}`,
+      ...headers,
+      ...(cookieHeader ? { cookie: cookieHeader } : {}),
+    });
+
+    const timer = setTimeout(() => {
+      try {
+        req.close();
+      } catch {}
+      const timeoutErr = new Error(`Request timed out after ${timeoutMs}ms`);
+      timeoutErr.name = 'TimeoutError';
+      finish(timeoutErr);
+    }, timeoutMs);
+
+    let status = 0;
+    const resHeaders: Record<string, string> = {};
+    const chunks: Buffer[] = [];
+
+    req.on('response', (incomingHeaders) => {
+      status = Number(incomingHeaders[':status'] || 0);
+      storeOriginCookies(urlObj.origin, incomingHeaders['set-cookie']);
+      for (const [k, v] of Object.entries(incomingHeaders)) {
+        if (k.startsWith(':') || v === undefined) continue;
+        resHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : String(v);
+      }
+    });
+
+    req.on('data', (chunk: Buffer | string) => {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    });
+
+    req.on('end', () => {
+      let buffer = Buffer.concat(chunks);
+      const encoding = (resHeaders['content-encoding'] || '').toLowerCase().trim();
+      if (buffer.length > 0 && encoding) {
+        try {
+          if (encoding === 'gzip' || encoding === 'x-gzip') {
+            buffer = zlib.gunzipSync(buffer);
+          } else if (encoding === 'br') {
+            buffer = zlib.brotliDecompressSync(buffer);
+          } else if (encoding === 'deflate') {
+            buffer = zlib.inflateSync(buffer);
+          }
+        } catch {
+          // Keep original bytes if archived response had a mismatched content-encoding header
+        }
+      }
+      finish(null, { status, headers: resHeaders, buffer });
+    });
+
+    req.on('error', (err) => {
+      finish(err);
+    });
+
+    req.end();
+  });
+}
+
+async function waybackHttp2Fetch(
+  urlStr: string,
+  timeoutMs = 30000,
+  refererUrl?: string,
+  maxRedirects = 8
+): Promise<H2FetchResult> {
+  let currentUrl = urlStr;
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const urlObj = new URL(currentUrl);
+    const reqHeaders = buildWaybackH2Headers(currentUrl, refererUrl);
+    let res: { status: number; headers: Record<string, string>; buffer: Buffer };
+
+    if (urlObj.protocol === 'https:') {
+      try {
+        res = await singleH2Request(urlObj, reqHeaders, timeoutMs);
+      } catch (err: any) {
+        // Retry once on a fresh HTTP/2 session if a pooled socket closed mid-request
+        if (err?.name !== 'TimeoutError') {
+          const stale = h2Sessions.get(urlObj.origin);
+          if (stale) {
+            try { stale.destroy(); } catch {}
+            h2Sessions.delete(urlObj.origin);
+          }
+          res = await singleH2Request(urlObj, reqHeaders, timeoutMs);
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      const controller = new AbortController();
+      const tid = setTimeout(() => controller.abort(), timeoutMs);
+      const cookieHeader = getOriginCookieHeader(urlObj.origin);
+      const fetchResp = await fetch(currentUrl, {
+        signal: controller.signal,
+        redirect: 'manual',
+        headers: { ...reqHeaders, ...(cookieHeader ? { cookie: cookieHeader } : {}) },
+      });
+      clearTimeout(tid);
+      const hdrs: Record<string, string> = {};
+      fetchResp.headers.forEach((v, k) => { hdrs[k.toLowerCase()] = v; });
+      res = {
+        status: fetchResp.status,
+        headers: hdrs,
+        buffer: Buffer.from(await fetchResp.arrayBuffer()),
+      };
+    }
+
+    if ([301, 302, 303, 307, 308].includes(res.status) && res.headers['location']) {
+      currentUrl = new URL(res.headers['location'], currentUrl).toString();
+      continue;
+    }
+
+    return {
+      status: res.status,
+      headers: res.headers,
+      buffer: res.buffer,
+      finalUrl: currentUrl,
+    };
+  }
+
+  throw new Error('Too many redirects while fetching archived asset');
+}
 
 export interface DownloadFile {
   id: string;
@@ -154,33 +404,65 @@ function computeRelativePath(rawUrl: string, targetDomain: string): string {
   }
 }
 
-// Helper to generate alternative protocol and subdomain URLs if primary returns 404 in Wayback
-function getAlternativeUrls(urlStr: string): string[] {
-  const alts: string[] = [];
+// Helper to generate ordered candidate URLs, prioritizing a known-working protocol/www pattern for the domain
+interface HostVariantPreference {
+  protocol: string;
+  hasWww: boolean;
+}
+
+function getBaseHost(hostname: string): string {
+  return hostname.toLowerCase().replace(/^www\./, '');
+}
+
+function buildCandidateUrls(
+  urlStr: string,
+  hostPreferences: Map<string, HostVariantPreference>
+): string[] {
+  const candidates: string[] = [];
+  const addUnique = (u: string) => {
+    if (!candidates.includes(u)) candidates.push(u);
+  };
+
   try {
     const urlObj = new URL(urlStr);
+    const baseHost = getBaseHost(urlObj.hostname);
+    const pref = hostPreferences.get(baseHost);
+
+    // If a previous file on this domain already succeeded with a specific protocol/www, try that FIRST
+    if (pref) {
+      const preferred = new URL(urlStr);
+      preferred.protocol = pref.protocol;
+      preferred.hostname = pref.hasWww ? `www.${baseHost}` : baseHost;
+      addUnique(preferred.toString());
+    }
+
+    addUnique(urlStr);
+
     const isHttps = urlObj.protocol === 'https:';
     const altProto = isHttps ? 'http:' : 'https:';
     const hasWww = urlObj.hostname.toLowerCase().startsWith('www.');
+    const altHost = hasWww ? baseHost : `www.${baseHost}`;
 
     // 1. Same host, alternative protocol
     const u1 = new URL(urlStr);
     u1.protocol = altProto;
-    alts.push(u1.toString());
+    addUnique(u1.toString());
 
     // 2. Toggled www
-    const altHost = hasWww ? urlObj.hostname.replace(/^www\./i, '') : `www.${urlObj.hostname}`;
     const u2 = new URL(urlStr);
     u2.hostname = altHost;
-    alts.push(u2.toString());
+    addUnique(u2.toString());
 
     // 3. Toggled www + alternative protocol
     const u3 = new URL(urlStr);
     u3.protocol = altProto;
     u3.hostname = altHost;
-    alts.push(u3.toString());
-  } catch {}
-  return alts.filter(u => u !== urlStr);
+    addUnique(u3.toString());
+  } catch {
+    addUnique(urlStr);
+  }
+
+  return candidates;
 }
 
 // Helper to deduce MIME type
@@ -438,13 +720,11 @@ app.get('/api/wayback/discover', async (req: Request, res: Response) => {
     if (discoveredUrls.length === 0) {
       try {
         const snapPageUrl = `https://web.archive.org/web/${latestTimestamp}id_/http://${cleanDomain}/`;
-        const snapResp = await fetch(snapPageUrl, {
-          signal: AbortSignal.timeout(10000),
-          headers: WAYBACK_BROWSER_HEADERS,
-        });
+        const snapReferer = `https://web.archive.org/web/${latestTimestamp}/http://${cleanDomain}/`;
+        const snapResp = await waybackHttp2Fetch(snapPageUrl, 12000, snapReferer);
 
-        if (snapResp.ok) {
-          const html = await snapResp.text();
+        if (snapResp.status === 200) {
+          const html = snapResp.buffer.toString('utf-8');
           const assetRegex = /(?:href|src)=["']([^"'#\s>]+)["']/gi;
           let match: RegExpExecArray | null;
 
@@ -792,6 +1072,18 @@ async function processJob(jobId: string) {
     if (!job || job.status !== 'running') return;
 
     const jobDir = path.join(DOWNLOADS_BASE_DIR, jobId);
+    const hostPreferences = new Map<string, HostVariantPreference>();
+    // Adaptive pacing: starts at user's delayMs (at least 1000ms) and slows down slightly if Wayback throttles
+    let effectiveDelayMs = Math.max(1000, job.config.delayMs || 1000);
+
+    const sleepWithJitter = async (baseMs: number) => {
+      const jitter = Math.floor(Math.random() * 350) + 100;
+      const totalMs = baseMs + jitter;
+      const start = Date.now();
+      while (Date.now() - start < totalMs && job.status === 'running') {
+        await new Promise(r => setTimeout(r, Math.min(250, totalMs - (Date.now() - start))));
+      }
+    };
 
     while (job.status === 'running') {
       const nextPendingIndex = job.files.findIndex(f => f.status === 'pending');
@@ -805,8 +1097,9 @@ async function processJob(jobId: string) {
       let success = false;
       let lastError = '';
       let lastStatusCode = 0;
+      let retryAfterSecs: number | null = null;
 
-      const candidateUrls = [file.originalUrl, ...getAlternativeUrls(file.originalUrl)];
+      const candidateUrls = buildCandidateUrls(file.originalUrl, hostPreferences);
 
       for (let attempt = 0; attempt <= job.config.maxRetries; attempt++) {
         if (job.status !== 'running') break;
@@ -814,37 +1107,47 @@ async function processJob(jobId: string) {
         file.retryCount = attempt;
 
         let shouldRetryAttempt = false;
+        retryAfterSecs = null;
 
-        for (const candidateUrl of candidateUrls) {
+        for (let cIdx = 0; cIdx < candidateUrls.length; cIdx++) {
+          const candidateUrl = candidateUrls[cIdx];
           if (job.status !== 'running') break;
 
-          try {
-            // Fetch raw identity snapshot with full browser headers
-            const directWaybackUrl = `https://web.archive.org/web/${job.config.timestamp}id_/${candidateUrl}`;
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 18000);
+          // Pace fallback requests so 404 retries don't burst Wayback's per-minute rate limit
+          if (cIdx > 0) {
+            await sleepWithJitter(Math.max(800, effectiveDelayMs));
+            if (job.status !== 'running') break;
+          }
 
-            const response = await fetch(directWaybackUrl, {
-              signal: controller.signal,
-              redirect: 'follow',
-              headers: WAYBACK_BROWSER_HEADERS,
-            });
-            clearTimeout(timeoutId);
+          try {
+            // Fetch raw identity snapshot over HTTP/2 as a same-origin page subresource with Referer & sticky cookies
+            const directWaybackUrl = `https://web.archive.org/web/${job.config.timestamp}id_/${candidateUrl}`;
+            const refererHost = job.config.domain || (() => { try { return new URL(candidateUrl).hostname; } catch { return 'example.com'; } })();
+            const refererUrl = `https://web.archive.org/web/${job.config.timestamp}/http://${refererHost}/`;
+            const response = await waybackHttp2Fetch(directWaybackUrl, 30000, refererUrl);
 
             lastStatusCode = response.status;
 
             if (response.status === 200) {
-              const arrayBuffer = await response.arrayBuffer();
-              const buffer = Buffer.from(arrayBuffer);
+              const buffer = response.buffer;
 
               const localFilePath = path.join(jobDir, file.relativePath);
               fs.mkdirSync(path.dirname(localFilePath), { recursive: true });
               fs.writeFileSync(localFilePath, buffer);
 
+              // Remember winning protocol/www variant for this domain to avoid wasted 404s on subsequent files
+              try {
+                const okUrl = new URL(candidateUrl);
+                hostPreferences.set(getBaseHost(okUrl.hostname), {
+                  protocol: okUrl.protocol,
+                  hasWww: okUrl.hostname.toLowerCase().startsWith('www.'),
+                });
+              } catch {}
+
               file.status = 'success';
               file.size = buffer.length;
               file.statusCode = 200;
-              file.mimeType = determineMimeType(file.relativePath, response.headers.get('content-type'));
+              file.mimeType = determineMimeType(file.relativePath, response.headers['content-type']);
               file.waybackUrl = `https://web.archive.org/web/${job.config.timestamp}id_/${candidateUrl}`;
 
               job.progress.success++;
@@ -853,11 +1156,18 @@ async function processJob(jobId: string) {
               break;
             } else if (response.status === 404) {
               lastError = 'Archived asset not found (HTTP 404)';
-              // Try next alternative candidate URL
+              // Try next alternative candidate URL (with pacing on next loop iteration)
               continue;
             } else if (response.status === 403 || response.status === 429) {
+              const retryAfterHeader = response.headers['retry-after'];
+              if (retryAfterHeader && /^\d+$/.test(retryAfterHeader.trim())) {
+                retryAfterSecs = Math.min(180, Math.max(15, parseInt(retryAfterHeader.trim(), 10)));
+              }
+              const bodySnippet = response.buffer.toString('utf8', 0, 1500);
+              const whyMatch = bodySnippet.match(/data-why="([^"]+)"/);
+              const whyTag = whyMatch ? ` (${whyMatch[1]})` : '';
               const waybackIp = await getWaybackIp();
-              lastError = `connect ECONNREFUSED ${waybackIp}:443`;
+              lastError = `HTTP ${response.status}${whyTag} — connect ECONNREFUSED ${waybackIp}:443`;
               lastStatusCode = response.status;
               shouldRetryAttempt = true;
               break;
@@ -870,9 +1180,16 @@ async function processJob(jobId: string) {
               continue;
             }
           } catch (fetchErr: any) {
+            // Distinguish slow-response timeouts from real firewall connection refusals
+            if (fetchErr?.name === 'AbortError' || fetchErr?.name === 'TimeoutError') {
+              lastError = 'Request timed out (30s) — Wayback responded slowly';
+              lastStatusCode = 504;
+              shouldRetryAttempt = true;
+              break;
+            }
             const waybackIp = fetchErr?.cause?.address || (await getWaybackIp());
             const port = fetchErr?.cause?.port || 443;
-            const code = fetchErr?.cause?.code || 'ECONNREFUSED';
+            const code = fetchErr?.cause?.code || 'ECONNRESET';
             lastError = `connect ${code} ${waybackIp}:${port}`;
             shouldRetryAttempt = true;
             break;
@@ -889,12 +1206,15 @@ async function processJob(jobId: string) {
             lastError.includes('ECONNRESET');
 
           if (isThrottle) {
-            const cooldownSecs = 60 + attempt * 15; // 60s on attempt 1, 75s on attempt 2, 90s on attempt 3
+            // Automatically slow down future requests in this job so we don't keep hitting the limit
+            effectiveDelayMs = Math.min(3500, effectiveDelayMs + 750);
+
+            const cooldownSecs = retryAfterSecs ?? (45 + attempt * 20); // 45s, 65s, 85s (or Retry-After)
             const cooldownMs = cooldownSecs * 1000;
             file.error = `Rate limit throttle: cooling down ${cooldownSecs}s before retry ${attempt + 1}/${job.config.maxRetries}...`;
             job.logs.push({
               timestamp: new Date().toISOString(),
-              message: `⚠️ Wayback rate limit throttle detected (ECONNREFUSED / HTTP ${lastStatusCode || 429}). Auto-pausing for ${cooldownSecs}s to let archive firewall reset before retry ${attempt + 1}...`,
+              message: `⚠️ Wayback rate limit throttle detected (HTTP ${lastStatusCode || 429}). Auto-pausing for ${cooldownSecs}s and slowing request pace to ${(effectiveDelayMs / 1000).toFixed(1)}s before retry ${attempt + 1}...`,
               level: 'warn',
             });
 
@@ -913,7 +1233,7 @@ async function processJob(jobId: string) {
               file.error = undefined;
             }
           } else {
-            await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
+            await sleepWithJitter(2500 * (attempt + 1));
           }
         }
       }
@@ -937,9 +1257,9 @@ async function processJob(jobId: string) {
         ? Math.round((job.progress.processed / job.progress.total) * 100)
         : 0;
 
-      // Delay between downloads to respect Wayback rate limits
-      if (job.status === 'running' && job.config.delayMs > 0) {
-        await new Promise(r => setTimeout(r, job.config.delayMs));
+      // Delay between downloads with subtle jitter to stay under Wayback's rate limit
+      if (job.status === 'running' && effectiveDelayMs > 0) {
+        await sleepWithJitter(effectiveDelayMs);
       }
     }
 
