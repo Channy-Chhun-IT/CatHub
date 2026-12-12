@@ -33,8 +33,29 @@ if (!fs.existsSync(DOWNLOADS_BASE_DIR)) {
   fs.mkdirSync(DOWNLOADS_BASE_DIR, { recursive: true });
 }
 
-// User-Agent that Wayback Machine allows reliably without cloudflare/bot challenge
-const WAYBACK_USER_AGENT = 'curl/7.88.1';
+// Realistic browser headers to satisfy Wayback Machine's anti-bot checks (avoids 429 N15 blocks on curl/bare fetch)
+const WAYBACK_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+const WAYBACK_BROWSER_HEADERS: Record<string, string> = {
+  'User-Agent': WAYBACK_USER_AGENT,
+  'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
+  'Accept-Language': 'en-US,en;q=0.9',
+  'Sec-Ch-Ua': '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+  'Sec-Ch-Ua-Mobile': '?0',
+  'Sec-Ch-Ua-Platform': '"Windows"',
+  'Sec-Fetch-Dest': 'document',
+  'Sec-Fetch-Mode': 'navigate',
+  'Sec-Fetch-Site': 'none',
+  'Sec-Fetch-User': '?1',
+  'Upgrade-Insecure-Requests': '1',
+};
+
+const WAYBACK_API_HEADERS: Record<string, string> = {
+  'User-Agent': WAYBACK_USER_AGENT,
+  'Accept': 'application/json, text/plain, */*',
+  'Accept-Language': 'en-US,en;q=0.9',
+};
 
 export interface DownloadFile {
   id: string;
@@ -363,7 +384,7 @@ app.get('/api/wayback/discover', async (req: Request, res: Response) => {
       const availResp = await fetch(
         `https://archive.org/wayback/available?url=${encodeURIComponent(cleanDomain)}`,
         {
-          headers: { 'User-Agent': WAYBACK_USER_AGENT, 'Accept': '*/*' },
+          headers: WAYBACK_API_HEADERS,
           signal: AbortSignal.timeout(7000),
         }
       );
@@ -384,7 +405,7 @@ app.get('/api/wayback/discover', async (req: Request, res: Response) => {
     try {
       const cdxUrl = `https://web.archive.org/cdx/search/cdx?url=${encodeURIComponent(cleanDomain)}/*&output=json&fl=original,timestamp,mimetype,statuscode&limit=150&collapse=urlkey`;
       const cdxResp = await fetch(cdxUrl, {
-        headers: { 'User-Agent': WAYBACK_USER_AGENT, 'Accept': '*/*' },
+        headers: WAYBACK_API_HEADERS,
         signal: AbortSignal.timeout(8000),
       });
 
@@ -419,7 +440,7 @@ app.get('/api/wayback/discover', async (req: Request, res: Response) => {
         const snapPageUrl = `https://web.archive.org/web/${latestTimestamp}id_/http://${cleanDomain}/`;
         const snapResp = await fetch(snapPageUrl, {
           signal: AbortSignal.timeout(10000),
-          headers: { 'User-Agent': WAYBACK_USER_AGENT, 'Accept': '*/*' },
+          headers: WAYBACK_BROWSER_HEADERS,
         });
 
         if (snapResp.ok) {
@@ -798,7 +819,7 @@ async function processJob(jobId: string) {
           if (job.status !== 'running') break;
 
           try {
-            // Fetch raw identity snapshot with reliable curl UA
+            // Fetch raw identity snapshot with full browser headers
             const directWaybackUrl = `https://web.archive.org/web/${job.config.timestamp}id_/${candidateUrl}`;
             const controller = new AbortController();
             const timeoutId = setTimeout(() => controller.abort(), 18000);
@@ -806,10 +827,7 @@ async function processJob(jobId: string) {
             const response = await fetch(directWaybackUrl, {
               signal: controller.signal,
               redirect: 'follow',
-              headers: {
-                'User-Agent': WAYBACK_USER_AGENT,
-                'Accept': '*/*',
-              },
+              headers: WAYBACK_BROWSER_HEADERS,
             });
             clearTimeout(timeoutId);
 
