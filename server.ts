@@ -928,7 +928,11 @@ app.post('/api/jobs/:id/resume', (req: Request, res: Response) => {
       message: 'Download job resumed',
       level: 'info',
     });
-    processJob(job.id);
+    if (jobCcMeta.has(job.id)) {
+      processCommonCrawlJob(job.id);
+    } else {
+      processJob(job.id);
+    }
   }
   return res.json({ success: true, status: job.status });
 });
@@ -989,7 +993,11 @@ app.post('/api/jobs/:id/retry-files', (req: Request, res: Response) => {
     level: 'info',
   });
 
-  processJob(job.id);
+  if (jobCcMeta.has(job.id)) {
+    processCommonCrawlJob(job.id);
+  } else {
+    processJob(job.id);
+  }
 
   return res.json({ success: true, retriedCount });
 });
@@ -1172,6 +1180,12 @@ async function processJob(jobId: string) {
               shouldRetryAttempt = true;
               break;
             } else if (response.status >= 500) {
+              const bodySnippet = response.buffer.toString('utf8', 0, 1200);
+              if (response.status === 503 && (bodySnippet.includes('__wmq') || bodySnippet.includes('/__wb/p/j'))) {
+                lastError = 'HTTP 503: Blocked by Wayback browser verification — use Common Crawl or Wayback URL Exporter tab';
+                lastStatusCode = 503;
+                break;
+              }
               lastError = `HTTP ${response.status}: Wayback service busy`;
               shouldRetryAttempt = true;
               break;
@@ -1277,6 +1291,663 @@ async function processJob(jobId: string) {
     activeJobProcessors.delete(jobId);
   }
 }
+
+// ============================================================================
+// Common Crawl Archive Engine & Wayback URL Exporter Endpoints
+// ============================================================================
+
+interface CcCollectionInfo {
+  id: string;
+  name: string;
+  cdxApi: string;
+}
+
+interface CcIndexRecord {
+  url: string;
+  timestamp: string;
+  mime: string;
+  status: string;
+  filename: string;
+  offset: number;
+  length: number;
+}
+
+const CC_USER_AGENT = 'CatHub/1.0 (Web Asset Archiver)';
+let cachedCcCollections: { fetchedAt: number; items: CcCollectionInfo[] } | null = null;
+const ccRecordCache = new Map<string, CcIndexRecord>();
+const jobCcMeta = new Map<string, { collection: string; records: Map<string, CcIndexRecord> }>();
+
+async function getCcCollections(): Promise<CcCollectionInfo[]> {
+  if (cachedCcCollections && Date.now() - cachedCcCollections.fetchedAt < 30 * 60 * 1000) {
+    return cachedCcCollections.items;
+  }
+
+  try {
+    const resp = await fetch('https://index.commoncrawl.org/collinfo.json', {
+      headers: { 'User-Agent': CC_USER_AGENT, 'Accept': 'application/json' },
+      signal: AbortSignal.timeout(12000),
+    });
+    if (resp.ok) {
+      const raw = (await resp.json()) as Array<{ id: string; name: string; 'cdx-api': string }>;
+      const items: CcCollectionInfo[] = raw.slice(0, 15).map(c => ({
+        id: c.id,
+        name: c.name,
+        cdxApi: c['cdx-api'] || `https://index.commoncrawl.org/${c.id}-index`,
+      }));
+      if (items.length > 0) {
+        cachedCcCollections = { fetchedAt: Date.now(), items };
+        return items;
+      }
+    }
+  } catch (err) {
+    console.warn('Common Crawl collinfo fetch failed, using fallback list:', err);
+  }
+
+  return [
+    { id: 'CC-MAIN-2026-51', name: 'December 2026 Index', cdxApi: 'https://index.commoncrawl.org/CC-MAIN-2026-51-index' },
+    { id: 'CC-MAIN-2026-47', name: 'November 2026 Index', cdxApi: 'https://index.commoncrawl.org/CC-MAIN-2026-47-index' },
+    { id: 'CC-MAIN-2026-43', name: 'October 2026 Index', cdxApi: 'https://index.commoncrawl.org/CC-MAIN-2026-43-index' },
+    { id: 'CC-MAIN-2026-38', name: 'September 2026 Index', cdxApi: 'https://index.commoncrawl.org/CC-MAIN-2026-38-index' },
+  ];
+}
+
+// Decode HTTP Transfer-Encoding: chunked body safely
+function decodeChunkedBody(buf: Buffer): Buffer {
+  const chunks: Buffer[] = [];
+  let pos = 0;
+  while (pos < buf.length) {
+    const lineEnd = buf.indexOf('\r\n', pos);
+    if (lineEnd === -1) break;
+    const sizeHex = buf.subarray(pos, lineEnd).toString('ascii').split(';')[0].trim();
+    const chunkSize = parseInt(sizeHex, 16);
+    if (Number.isNaN(chunkSize) || chunkSize <= 0) break;
+    const dataStart = lineEnd + 2;
+    const dataEnd = Math.min(buf.length, dataStart + chunkSize);
+    chunks.push(buf.subarray(dataStart, dataEnd));
+    pos = dataEnd + 2;
+  }
+  return chunks.length > 0 ? Buffer.concat(chunks) : buf;
+}
+
+// Extract raw HTTP response payload & Content-Type from a gzipped Common Crawl WARC record
+function extractWarcHttpBody(gzBuffer: Buffer): { body: Buffer; contentType?: string } {
+  const raw = zlib.gunzipSync(gzBuffer);
+  const crlfSep = Buffer.from('\r\n\r\n');
+  const lfSep = Buffer.from('\n\n');
+
+  let sep = crlfSep;
+  let warcHeaderEnd = raw.indexOf(crlfSep);
+  if (warcHeaderEnd === -1) {
+    sep = lfSep;
+    warcHeaderEnd = raw.indexOf(lfSep);
+  }
+  if (warcHeaderEnd === -1) {
+    return { body: raw };
+  }
+
+  const httpStart = warcHeaderEnd + sep.length;
+  let httpHeaderEnd = raw.indexOf(crlfSep, httpStart);
+  let httpSepLen = 4;
+  if (httpHeaderEnd === -1) {
+    httpHeaderEnd = raw.indexOf(lfSep, httpStart);
+    httpSepLen = 2;
+  }
+  if (httpHeaderEnd === -1) {
+    return { body: raw.subarray(httpStart) };
+  }
+
+  const httpHeaderText = raw.subarray(httpStart, httpHeaderEnd).toString('latin1');
+  let body: Buffer = raw.subarray(httpHeaderEnd + httpSepLen);
+
+  // Trim trailing WARC record separator (\r\n\r\n)
+  if (body.length >= 4 && body.subarray(body.length - 4).equals(crlfSep)) {
+    body = body.subarray(0, body.length - 4);
+  }
+
+  const headerMap = new Map<string, string>();
+  for (const line of httpHeaderText.split(/\r?\n/).slice(1)) {
+    const colon = line.indexOf(':');
+    if (colon > 0) {
+      headerMap.set(line.slice(0, colon).trim().toLowerCase(), line.slice(colon + 1).trim());
+    }
+  }
+
+  const transferEncoding = (headerMap.get('transfer-encoding') || '').toLowerCase();
+  if (transferEncoding.includes('chunked')) {
+    try {
+      body = decodeChunkedBody(body);
+    } catch {}
+  }
+
+  const contentEncoding = (headerMap.get('content-encoding') || '').toLowerCase().trim();
+  if (body.length > 0 && contentEncoding) {
+    try {
+      if (contentEncoding === 'gzip' || contentEncoding === 'x-gzip') {
+        body = zlib.gunzipSync(body);
+      } else if (contentEncoding === 'br') {
+        body = zlib.brotliDecompressSync(body);
+      } else if (contentEncoding === 'deflate') {
+        body = zlib.inflateSync(body);
+      }
+    } catch {}
+  }
+
+  return { body, contentType: headerMap.get('content-type') };
+}
+
+async function queryCommonCrawlIndex(
+  collection: string,
+  urlPattern: string,
+  limit = 100
+): Promise<CcIndexRecord[]> {
+  const safeCollection = collection.replace(/[^A-Za-z0-9_-]/g, '');
+  const apiUrl = `https://index.commoncrawl.org/${safeCollection}-index?url=${encodeURIComponent(urlPattern)}&output=json&filter=status:200&limit=${limit}`;
+  const resp = await fetch(apiUrl, {
+    headers: { 'User-Agent': CC_USER_AGENT, 'Accept': 'application/json, text/plain, */*' },
+    signal: AbortSignal.timeout(45000),
+  });
+
+  if (resp.status === 404) return [];
+  if (!resp.ok) {
+    throw new Error(`Common Crawl Index returned HTTP ${resp.status}`);
+  }
+
+  const text = await resp.text();
+  const records: CcIndexRecord[] = [];
+  const seen = new Set<string>();
+
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || !trimmed.startsWith('{')) continue;
+    try {
+      const obj = JSON.parse(trimmed);
+      const recUrl = String(obj.url || '');
+      const offset = Number(obj.offset);
+      const length = Number(obj.length);
+      if (!recUrl || !obj.filename || Number.isNaN(offset) || Number.isNaN(length) || length <= 0) {
+        continue;
+      }
+      if (seen.has(recUrl)) continue;
+      seen.add(recUrl);
+
+      const rec: CcIndexRecord = {
+        url: recUrl,
+        timestamp: String(obj.timestamp || ''),
+        mime: String(obj['mime-detected'] || obj.mime || 'application/octet-stream'),
+        status: String(obj.status || '200'),
+        filename: String(obj.filename),
+        offset,
+        length,
+      };
+      records.push(rec);
+      ccRecordCache.set(`${safeCollection}::${recUrl}`, rec);
+    } catch {}
+  }
+
+  return records;
+}
+
+// Common Crawl Collections Route: GET /api/cc/collections
+app.get('/api/cc/collections', async (req: Request, res: Response) => {
+  const collections = await getCcCollections();
+  return res.json({ collections });
+});
+
+// Common Crawl Discover Route: GET /api/cc/discover
+app.get('/api/cc/discover', async (req: Request, res: Response) => {
+  const rawDomain = (req.query.domain as string) || '';
+  const excludeHtml = req.query.excludeHtml === 'true';
+  const strictAssetsOnly = req.query.strictAssetsOnly === 'true';
+  const limit = Math.min(200, Math.max(10, Number(req.query.limit) || 120));
+
+  const cleanDomain = sanitizeDomain(rawDomain);
+  if (!cleanDomain) {
+    return res.status(400).json({ error: 'Please enter a target domain first' });
+  }
+
+  try {
+    const collections = await getCcCollections();
+    const requestedCollection = ((req.query.collection as string) || '').trim();
+    const collection = requestedCollection || collections[0]?.id || 'CC-MAIN-2026-51';
+
+    let records = await queryCommonCrawlIndex(collection, `${cleanDomain}/*`, limit);
+    if (records.length === 0) {
+      records = await queryCommonCrawlIndex(collection, cleanDomain, 20);
+    }
+
+    const filtered = records.filter(r => {
+      if (excludeHtml && (r.mime.toLowerCase().includes('text/html') || !isUrlAllowed(r.url, true, false))) {
+        return false;
+      }
+      if (strictAssetsOnly && !isUrlAllowed(r.url, excludeHtml, true)) {
+        return false;
+      }
+      return true;
+    });
+
+    return res.json({
+      collection,
+      domain: cleanDomain,
+      totalFound: filtered.length,
+      totalRaw: records.length,
+      records: filtered,
+    });
+  } catch (err: any) {
+    const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+    return res.status(isTimeout ? 504 : 500).json({
+      error: isTimeout
+        ? 'Common Crawl index took too long to respond (45s). Try again or pick an earlier monthly index.'
+        : err?.message || 'Failed to query Common Crawl Index',
+    });
+  }
+});
+
+// Common Crawl Create Job Route: POST /api/cc/jobs
+app.post('/api/cc/jobs', async (req: Request, res: Response) => {
+  const {
+    domain = '',
+    collection = '',
+    rawUrlsText,
+    urls,
+    records = [],
+    delayMs = 250,
+    maxRetries = 2,
+    excludeHtml = false,
+    strictAssetsOnly = false,
+  } = req.body;
+
+  const collections = await getCcCollections();
+  const safeCollection = (collection || collections[0]?.id || 'CC-MAIN-2026-51').replace(/[^A-Za-z0-9_-]/g, '');
+  const cleanDomain = sanitizeDomain(domain || '');
+
+  const recordMap = new Map<string, CcIndexRecord>();
+  if (Array.isArray(records)) {
+    for (const r of records) {
+      if (r && r.url && r.filename && typeof r.offset === 'number' && typeof r.length === 'number') {
+        recordMap.set(String(r.url), r as CcIndexRecord);
+        ccRecordCache.set(`${safeCollection}::${String(r.url)}`, r as CcIndexRecord);
+      }
+    }
+  }
+
+  let parsedUrls = parseInputUrls(
+    urls || rawUrlsText,
+    cleanDomain,
+    Boolean(excludeHtml),
+    Boolean(strictAssetsOnly)
+  );
+  if (parsedUrls.length === 0 && Boolean(strictAssetsOnly)) {
+    parsedUrls = parseInputUrls(urls || rawUrlsText, cleanDomain, Boolean(excludeHtml), false);
+  }
+  if (parsedUrls.length === 0 && recordMap.size > 0) {
+    parsedUrls = Array.from(recordMap.keys());
+  }
+
+  if (parsedUrls.length === 0) {
+    return res.status(400).json({ error: 'Please discover or paste at least one URL to download from Common Crawl.' });
+  }
+
+  const jobId = `cc_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+  const jobDir = path.join(DOWNLOADS_BASE_DIR, jobId);
+  fs.mkdirSync(jobDir, { recursive: true });
+
+  const files: DownloadFile[] = parsedUrls.map((urlStr, index) => {
+    const relPath = computeRelativePath(urlStr, cleanDomain);
+    const cached = recordMap.get(urlStr) || ccRecordCache.get(`${safeCollection}::${urlStr}`);
+    return {
+      id: `ccfile_${index + 1}_${Math.random().toString(36).substring(2, 6)}`,
+      originalUrl: urlStr,
+      waybackUrl: cached
+        ? `https://data.commoncrawl.org/${cached.filename}`
+        : `https://index.commoncrawl.org/${safeCollection}-index?url=${encodeURIComponent(urlStr)}`,
+      relativePath: relPath,
+      status: 'pending',
+      size: 0,
+      mimeType: determineMimeType(relPath, cached?.mime),
+      retryCount: 0,
+    };
+  });
+
+  const jobState: JobState = {
+    id: jobId,
+    createdAt: new Date().toISOString(),
+    status: 'running',
+    config: {
+      domain: cleanDomain || 'commoncrawl',
+      timestamp: safeCollection,
+      delayMs: Math.max(100, Number(delayMs) || 250),
+      maxRetries: Math.min(5, Math.max(1, Number(maxRetries) || 2)),
+      excludeHtml: Boolean(excludeHtml),
+      strictAssetsOnly: Boolean(strictAssetsOnly),
+    },
+    progress: {
+      total: files.length,
+      processed: 0,
+      success: 0,
+      notFound: 0,
+      failed: 0,
+      totalBytes: 0,
+      percent: 0,
+      currentItemIndex: 0,
+    },
+    files,
+    logs: [
+      {
+        timestamp: new Date().toISOString(),
+        message: `Common Crawl job started (${safeCollection}) with ${files.length} URL(s)`,
+        level: 'info',
+      },
+    ],
+  };
+
+  jobs.set(jobId, jobState);
+  jobCcMeta.set(jobId, { collection: safeCollection, records: recordMap });
+  processCommonCrawlJob(jobId);
+
+  return res.json({ jobId, totalUrls: files.length, collection: safeCollection });
+});
+
+async function processCommonCrawlJob(jobId: string) {
+  if (activeJobProcessors.has(jobId)) return;
+  activeJobProcessors.add(jobId);
+
+  try {
+    const job = jobs.get(jobId);
+    const meta = jobCcMeta.get(jobId);
+    if (!job || !meta || job.status !== 'running') return;
+
+    const jobDir = path.join(DOWNLOADS_BASE_DIR, jobId);
+
+    while (job.status === 'running') {
+      const nextIdx = job.files.findIndex(f => f.status === 'pending');
+      if (nextIdx === -1) break;
+
+      const file = job.files[nextIdx];
+      file.status = 'downloading';
+      job.progress.currentItemIndex = nextIdx;
+      job.progress.currentUrl = file.originalUrl;
+
+      let success = false;
+      let lastError = '';
+      let lastStatusCode = 0;
+
+      try {
+        // 1. Resolve Common Crawl WARC pointer from job/global cache or live index lookup
+        let record =
+          meta.records.get(file.originalUrl) ||
+          ccRecordCache.get(`${meta.collection}::${file.originalUrl}`);
+
+        if (!record) {
+          const candidates = buildCandidateUrls(file.originalUrl, new Map());
+          for (const candidate of candidates) {
+            if (job.status !== 'running') break;
+            const cachedCand = ccRecordCache.get(`${meta.collection}::${candidate}`);
+            if (cachedCand) {
+              record = cachedCand;
+              break;
+            }
+            const found = await queryCommonCrawlIndex(meta.collection, candidate, 1);
+            if (found.length > 0) {
+              record = found[0];
+              break;
+            }
+          }
+        }
+
+        if (!record) {
+          lastStatusCode = 404;
+          lastError = `Not archived in ${meta.collection} (try an earlier crawl index)`;
+        } else {
+          // 2. Fetch exact WARC byte-range slice from public data.commoncrawl.org
+          const rangeEnd = record.offset + record.length - 1;
+          for (let attempt = 0; attempt <= job.config.maxRetries; attempt++) {
+            if (job.status !== 'running') break;
+            file.retryCount = attempt;
+
+            try {
+              const warcResp = await fetch(`https://data.commoncrawl.org/${record.filename}`, {
+                headers: {
+                  'User-Agent': CC_USER_AGENT,
+                  'Range': `bytes=${record.offset}-${rangeEnd}`,
+                },
+                signal: AbortSignal.timeout(25000),
+              });
+              lastStatusCode = warcResp.status;
+
+              if (warcResp.status === 200 || warcResp.status === 206) {
+                const gzBuffer = Buffer.from(await warcResp.arrayBuffer());
+                const { body, contentType } = extractWarcHttpBody(gzBuffer);
+
+                const localFilePath = path.join(jobDir, file.relativePath);
+                fs.mkdirSync(path.dirname(localFilePath), { recursive: true });
+                fs.writeFileSync(localFilePath, body);
+
+                file.status = 'success';
+                file.size = body.length;
+                file.statusCode = 200;
+                file.mimeType = determineMimeType(file.relativePath, contentType || record.mime);
+                file.waybackUrl = `https://data.commoncrawl.org/${record.filename}`;
+
+                job.progress.success++;
+                job.progress.totalBytes += body.length;
+                success = true;
+                break;
+              } else if (warcResp.status === 404) {
+                lastError = 'WARC segment not found (HTTP 404)';
+                break;
+              } else {
+                lastError = `Common Crawl data returned HTTP ${warcResp.status}`;
+                if (attempt < job.config.maxRetries) {
+                  await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
+                }
+              }
+            } catch (fetchErr: any) {
+              lastError = fetchErr?.message || 'Failed fetching WARC slice';
+              if (attempt < job.config.maxRetries) {
+                await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
+              }
+            }
+          }
+        }
+      } catch (err: any) {
+        lastError = err?.message || 'Common Crawl lookup failed';
+        lastStatusCode = 500;
+      }
+
+      if (!success) {
+        if (lastStatusCode === 404) {
+          file.status = 'not_found';
+          file.statusCode = 404;
+          file.error = lastError || 'Not found in Common Crawl index';
+          job.progress.notFound++;
+        } else {
+          file.status = 'error';
+          file.statusCode = lastStatusCode || 500;
+          file.error = lastError || 'Download failed';
+          job.progress.failed++;
+        }
+      }
+
+      job.progress.processed = job.progress.success + job.progress.notFound + job.progress.failed;
+      job.progress.percent = job.progress.total > 0
+        ? Math.round((job.progress.processed / job.progress.total) * 100)
+        : 0;
+
+      if (job.status === 'running' && job.config.delayMs > 0) {
+        await new Promise(r => setTimeout(r, job.config.delayMs));
+      }
+    }
+
+    const remainingPending = job.files.filter(f => f.status === 'pending').length;
+    if (remainingPending === 0 && job.status === 'running') {
+      job.status = 'completed';
+      job.progress.currentUrl = undefined;
+      job.logs.push({
+        timestamp: new Date().toISOString(),
+        message: `Common Crawl job completed. ${job.progress.success} saved, ${job.progress.notFound} missing, ${job.progress.failed} errors.`,
+        level: 'info',
+      });
+    }
+  } finally {
+    activeJobProcessors.delete(jobId);
+  }
+}
+
+// Wayback URL Exporter Route: POST /api/wayback/export-urls
+app.post('/api/wayback/export-urls', (req: Request, res: Response) => {
+  const {
+    domain = '',
+    timestamp = '',
+    rawUrlsText = '',
+    urls,
+    mode = 'id_',
+    protocolMode = 'keep',
+    excludeHtml = true,
+    strictAssetsOnly = false,
+  } = req.body;
+
+  const cleanDomain = sanitizeDomain(domain || '');
+  const cleanTimestamp = formatTimestamp(timestamp);
+  const flag = mode === 'standard' ? '' : 'id_';
+
+  let parsed = parseInputUrls(
+    urls || rawUrlsText,
+    cleanDomain,
+    Boolean(excludeHtml),
+    Boolean(strictAssetsOnly)
+  );
+  if (parsed.length === 0 && Boolean(strictAssetsOnly)) {
+    parsed = parseInputUrls(urls || rawUrlsText, cleanDomain, Boolean(excludeHtml), false);
+  }
+
+  const seenFinal = new Set<string>();
+  const items: Array<{ originalUrl: string; waybackUrl: string; relativePath: string; mimeType: string }> = [];
+
+  for (const rawUrl of parsed) {
+    let normalized = rawUrl;
+    try {
+      const u = new URL(rawUrl);
+      if (protocolMode === 'http') {
+        u.protocol = 'http:';
+      } else if (protocolMode === 'https') {
+        u.protocol = 'https:';
+      } else if (protocolMode === 'strip_www') {
+        u.hostname = u.hostname.replace(/^www\./i, '');
+      } else if (protocolMode === 'http_no_www') {
+        u.protocol = 'http:';
+        u.hostname = u.hostname.replace(/^www\./i, '');
+      }
+      normalized = u.toString();
+    } catch {}
+
+    const waybackUrl = `https://web.archive.org/web/${cleanTimestamp}${flag}/${normalized}`;
+    if (seenFinal.has(waybackUrl)) continue;
+    seenFinal.add(waybackUrl);
+
+    const relativePath = computeRelativePath(normalized, cleanDomain);
+    items.push({
+      originalUrl: normalized,
+      waybackUrl,
+      relativePath,
+      mimeType: determineMimeType(relativePath),
+    });
+  }
+
+  return res.json({
+    domain: cleanDomain,
+    timestamp: cleanTimestamp,
+    mode: flag || 'standard',
+    count: items.length,
+    items,
+  });
+});
+
+// Temporary HTTPS download staging for client-rebuilt folder ZIPs (prevents Chrono/extension blob: URL network errors)
+const REBUILT_ZIPS_DIR = path.join(DOWNLOADS_BASE_DIR, '_rebuilt');
+if (!fs.existsSync(REBUILT_ZIPS_DIR)) {
+  fs.mkdirSync(REBUILT_ZIPS_DIR, { recursive: true });
+}
+const rebuiltZips = new Map<string, { filePath: string; filename: string; size: number; createdAt: number }>();
+
+function cleanupExpiredRebuiltZips() {
+  const cutoff = Date.now() - 30 * 60 * 1000;
+  for (const [token, info] of rebuiltZips.entries()) {
+    if (info.createdAt < cutoff) {
+      rebuiltZips.delete(token);
+      try {
+        if (fs.existsSync(info.filePath)) fs.unlinkSync(info.filePath);
+      } catch {}
+    }
+  }
+}
+
+app.post('/api/wayback/rebuilt-zip', (req: Request, res: Response) => {
+  cleanupExpiredRebuiltZips();
+
+  const rawName = String(req.query.filename || 'cathub-folders.zip');
+  let safeName = rawName.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '');
+  if (!safeName.toLowerCase().endsWith('.zip')) safeName += '.zip';
+  if (safeName.length > 140) safeName = safeName.slice(0, 136) + '.zip';
+
+  const token = `rz_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const filePath = path.join(REBUILT_ZIPS_DIR, `${token}.zip`);
+  const writeStream = fs.createWriteStream(filePath);
+  const MAX_BYTES = 250 * 1024 * 1024;
+  let totalBytes = 0;
+  let aborted = false;
+
+  const fail = (status: number, message: string) => {
+    if (aborted) return;
+    aborted = true;
+    try { writeStream.destroy(); } catch {}
+    try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch {}
+    if (!res.headersSent) res.status(status).json({ error: message });
+  };
+
+  req.on('data', (chunk: Buffer) => {
+    if (aborted) return;
+    totalBytes += chunk.length;
+    if (totalBytes > MAX_BYTES) {
+      fail(413, 'Rebuilt ZIP exceeds 250 MB limit');
+      return;
+    }
+    writeStream.write(chunk);
+  });
+
+  req.on('end', () => {
+    if (aborted) return;
+    writeStream.end(() => {
+      if (aborted) return;
+      if (totalBytes < 22) {
+        fail(400, 'Empty or invalid ZIP payload');
+        return;
+      }
+      rebuiltZips.set(token, { filePath, filename: safeName, size: totalBytes, createdAt: Date.now() });
+      const downloadUrl = `/api/wayback/rebuilt-zip/${encodeURIComponent(token)}/${encodeURIComponent(safeName)}`;
+      res.json({ token, filename: safeName, size: totalBytes, downloadUrl });
+    });
+  });
+
+  req.on('error', () => fail(500, 'Upload interrupted'));
+  writeStream.on('error', () => fail(500, 'Failed saving rebuilt ZIP'));
+});
+
+app.get(['/api/wayback/rebuilt-zip/:token', '/api/wayback/rebuilt-zip/:token/:filename'], (req: Request, res: Response) => {
+  const token = String(req.params.token || '');
+  if (!/^rz_[0-9]+_[a-z0-9]+$/i.test(token)) {
+    return res.status(400).json({ error: 'Invalid download token' });
+  }
+  const info = rebuiltZips.get(token);
+  if (!info || !fs.existsSync(info.filePath)) {
+    return res.status(404).json({ error: 'Rebuilt ZIP expired or not found. Please select the folder and rebuild again.' });
+  }
+  res.setHeader('Content-Type', 'application/zip');
+  res.setHeader('Content-Disposition', `attachment; filename="${info.filename}"`);
+  res.setHeader('Content-Length', String(info.size));
+  res.setHeader('Cache-Control', 'private, max-age=1800');
+  return fs.createReadStream(info.filePath).pipe(res);
+});
+
 
 // Explicit logo routes with no-cache to support immediate user uploads
 app.get(['/logo.png', '/assets/logo.png'], (req: Request, res: Response) => {
